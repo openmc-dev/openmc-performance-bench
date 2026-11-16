@@ -56,7 +56,7 @@ def build_site(results_dir: Path, output: Path, commit_cache: Path | None = None
     _write_json(data_dir / "perf.json", dataset)
     _write_json(data_dir / "regressions.json", {
         "series": [asdict(r) for r in results],
-        "changes": group_changes(results),
+        "changes": group_changes(results, dataset["commits"]),
         "results_changes": results_changes(results),
     })
     print(f"Wrote dashboard to {output} ({len(dataset['commits'])} commits)")

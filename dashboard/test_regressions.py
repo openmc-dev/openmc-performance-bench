@@ -265,5 +265,53 @@ class Analyze(unittest.TestCase):
         self.assertEqual([(g["benchmark"], g["commit_index"]) for g in groups], [("B0", 25)])
 
 
+class SetupChanges(unittest.TestCase):
+    """Events at or just after a benchmark setup change are flagged."""
+
+    def groups_with_setup_change_at(self, ci):
+        ds = Analyze().dataset(step_benchmarks=3, step_parallel=False)  # steps at 20
+        ds["commits"][ci]["setup_change"] = {"from": "a" * 40, "to": "b" * 40,
+                                             "reasons": ["benchmark suite"], "paths": []}
+        return [g for g in group_changes(analyze(ds), ds["commits"]) if g["role"] == "alert"]
+
+    def test_event_at_setup_change_flagged(self):
+        groups = self.groups_with_setup_change_at(20)
+        self.assertEqual(len(groups), 3)
+        for g in groups:
+            self.assertEqual(g["setup_change"]["commit_index"], 20)
+            self.assertEqual(g["setup_change"]["reasons"], ["benchmark suite"])
+
+    def test_event_one_commit_after_setup_change_flagged(self):
+        groups = self.groups_with_setup_change_at(19)
+        self.assertTrue(all(g["setup_change"]["commit_index"] == 19 for g in groups))
+
+    def test_late_confirmation_of_flagged_step_flagged(self):
+        # Two benchmarks step at the setup change; one more, noisier, a little later
+        ds = Analyze().dataset(step_benchmarks=2, n_benchmarks=3, step_parallel=False)
+        late = ds["benchmarks"]["B2"]["transport_time"]
+        late["(1, None)"] = noisy(22, seed=7) + noisy(18, level=11.0, seed=8)
+        ds["commits"][20]["setup_change"] = {"from": "a", "to": "b", "reasons": ["x"], "paths": []}
+        groups = [g for g in group_changes(analyze(ds), ds["commits"]) if g["role"] == "alert"]
+        late_groups = [g for g in groups if g["commit_index"] == 22]
+        self.assertEqual(len(late_groups), 1)
+        self.assertEqual(late_groups[0]["setup_change"]["commit_index"], 20)
+
+    def test_other_metric_after_setup_change_not_flagged(self):
+        ds = Analyze().dataset(step_benchmarks=3, step_parallel=False)  # steps at 20
+        ds["commits"][18]["setup_change"] = {"from": "a", "to": "b", "reasons": ["x"], "paths": []}
+        groups = [g for g in group_changes(analyze(ds), ds["commits"]) if g["role"] == "alert"]
+        self.assertTrue(all(g["setup_change"] is None for g in groups))
+
+    def test_unrelated_setup_change_not_flagged(self):
+        for ci in (17, 18, 21, 30):  # too early, or after the event
+            groups = self.groups_with_setup_change_at(ci)
+            self.assertTrue(all(g["setup_change"] is None for g in groups), ci)
+
+    def test_without_commits_not_flagged(self):
+        ds = Analyze().dataset(step_benchmarks=3, step_parallel=False)
+        groups = [g for g in group_changes(analyze(ds)) if g["role"] == "alert"]
+        self.assertTrue(all(g["setup_change"] is None for g in groups))
+
+
 if __name__ == "__main__":
     unittest.main()

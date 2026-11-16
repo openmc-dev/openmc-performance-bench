@@ -49,6 +49,7 @@ export function niceTicks(min, max, count = 4) {
  *   range       [first, last] commit indices to show (inclusive)
  *   changes     [{commit_index, kind, change}] markers to draw
  *   levels      [{from, to, value}] optional baseline/after level segments
+ *   markers     commit indices to mark with a dashed rule (benchmark setup changes)
  *   format      value -> string (axis ticks use formatTick if given)
  *   formatTick  value -> short string for the y-axis
  *   xLabel      commit index -> short string for the x-axis
@@ -142,7 +143,12 @@ export function lineChart(el, opts) {
       w += `L${x(b)},${m.top + ph}Z`;
       svg.append(s("path", { class: "series-wash", d: w }));
     }
-    // Change markers and levels: above the wash, below the line
+    // Setup-change markers, then change markers and levels: above the wash,
+    // below the line
+    for (const i of opts.markers || []) {
+      if (i < i0 || i > i1) continue;
+      svg.append(s("line", { class: "setup-rule", x1: x(i), x2: x(i), y1: m.top, y2: m.top + ph }));
+    }
     for (const c of opts.changes || []) {
       if (c.commit_index < i0 || c.commit_index > i1) continue;
       const cx = x(c.commit_index);

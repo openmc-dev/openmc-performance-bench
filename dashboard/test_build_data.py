@@ -6,7 +6,8 @@ Run with:  python -m unittest discover dashboard
 import math
 import unittest
 
-from build_data import build_series, config_labels
+from build_data import (annotate_setup_changes, build_series, config_labels, setup_change,
+                        suite_info)
 
 COLUMNS = ["result", "params"]
 
@@ -65,6 +66,58 @@ class BuildSeries(unittest.TestCase):
         r = run({key: [[math.nan], [["(1, None)"]]]})
         series, _ = build_series([r], {})
         self.assertEqual(series["B"]["transport_time"]["(1, None)"], [None])
+
+
+def fake_diff(changes):
+    """A stand-in for `git diff --name-only` from {(old, new): [paths]}."""
+    return lambda old, new: changes.get((old, new))
+
+
+class SetupChange(unittest.TestCase):
+    def test_measurement_paths_count(self):
+        sc = setup_change({"commit": "a"}, {"commit": "b"},
+                          fake_diff({("a", "b"): ["benchmarks/models/x.py", "README.md"]}))
+        self.assertEqual(sc["reasons"], ["benchmark suite"])
+        self.assertEqual(sc["paths"], ["benchmarks/models/x.py"])
+
+    def test_workflow_and_config_count(self):
+        for path in (".github/workflows/benchmark.yml", "asv.conf.json"):
+            sc = setup_change({"commit": "a"}, {"commit": "b"}, fake_diff({("a", "b"): [path]}))
+            self.assertIsNotNone(sc, path)
+
+    def test_dashboard_only_change_ignored(self):
+        diff = fake_diff({("a", "b"): ["dashboard/site/app.js", "README.md",
+                                       ".github/workflows/publish-dashboard.yml"]})
+        self.assertIsNone(setup_change({"commit": "a"}, {"commit": "b"}, diff))
+
+    def test_unknown_history_counts(self):
+        sc = setup_change({"commit": "a"}, {"commit": "b"}, fake_diff({}))
+        self.assertEqual(sc["reasons"], ["benchmark suite (files unknown)"])
+        self.assertIsNone(sc["paths"])
+
+    def test_machine_image_change(self):
+        sc = setup_change({"commit": "a", "ami_id": "ami-1"}, {"commit": "a", "ami_id": "ami-2"},
+                          fake_diff({}))
+        self.assertEqual(sc["reasons"], ["machine image"])
+
+    def test_same_setup(self):
+        self.assertIsNone(setup_change({"commit": "a", "ami_id": "ami-1"},
+                                       {"commit": "a", "ami_id": "ami-1"}, fake_diff({})))
+
+    def test_annotate_skips_unknown_suites(self):
+        records = [{"suite": {"commit": "a"}}, {"suite": None}, {"suite": {"commit": "a"}},
+                   {"suite": {"commit": "b"}}, {"suite": {"commit": "b"}}]
+        annotate_setup_changes(records, fake_diff({("a", "b"): ["benchmarks/x.py"]}))
+        self.assertEqual([r["setup_change"] is not None for r in records],
+                         [False, False, False, True, False])
+
+    def test_suite_info_from_metadata(self):
+        r = {"system_metadata": {"benchmark_suite": {"commit": "abc", "run_url": "u",
+                                                     "backfilled": True}}}
+        self.assertEqual(suite_info(r), {"commit": "abc", "ami_id": None, "kernel": None,
+                                         "run_url": "u"})
+        self.assertIsNone(suite_info({}))
+        self.assertIsNone(suite_info({"system_metadata": {"benchmark_suite": {"commit": None}}}))
 
 
 if __name__ == "__main__":

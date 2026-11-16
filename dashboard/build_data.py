@@ -11,6 +11,10 @@ added for every benchmark that reports transport time:
 
 Commit titles, authors and PR numbers are fetched from the GitHub API and cached
 so that each commit is only looked up once.
+
+Each commit also records the benchmark setup that produced its results (the
+benchmark-suite commit and machine image, from the results' metadata) and, when
+that setup changed in a way that can affect measurements, a ``setup_change``.
 """
 
 from __future__ import annotations
@@ -20,6 +24,7 @@ import json
 import math
 import os
 import re
+import subprocess
 import sys
 import urllib.error
 import urllib.request
@@ -28,6 +33,16 @@ from itertools import product
 from pathlib import Path
 
 OPENMC_REPO = "openmc-dev/openmc"
+BENCH_REPO_DIR = Path(__file__).resolve().parent.parent
+
+# Benchmark-suite paths whose changes can affect measurements. Changes to other
+# files (the dashboard, documentation, ...) don't count as setup changes.
+MEASUREMENT_PATHS = (
+    "benchmarks/",
+    "asv.conf.json",
+    ".github/workflows/benchmark.yml",
+    "run_benchmark.py",
+)
 SERIAL_CONFIG = "(1, None)"
 EFFICIENCY_METRIC = "parallel_efficiency"
 
@@ -159,6 +174,70 @@ def fetch_commit_info(sha: str, token: str | None) -> dict | None:
     }
 
 
+def suite_info(run: dict) -> dict | None:
+    """The benchmark setup recorded with a result, or None if unknown."""
+    suite = (run.get("system_metadata") or {}).get("benchmark_suite") or {}
+    if not suite.get("commit"):
+        return None
+    return {k: suite.get(k) for k in ("commit", "ami_id", "kernel", "run_url")}
+
+
+def changed_paths(old: str, new: str, repo_dir: Path = BENCH_REPO_DIR) -> list[str] | None:
+    """Files changed in the benchmark suite between two commits (None if unknown)."""
+    try:
+        out = subprocess.check_output(
+            ["git", "-C", str(repo_dir), "diff", "--name-only", old, new],
+            stderr=subprocess.DEVNULL, text=True)
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    return out.split()
+
+
+def _affects_measurements(path: str) -> bool:
+    return any(path == p or (p.endswith("/") and path.startswith(p))
+               for p in MEASUREMENT_PATHS)
+
+
+def setup_change(old: dict, new: dict, diff=changed_paths) -> dict | None:
+    """Describe how the benchmark setup changed between two results, if it did.
+
+    Returns None when nothing that can affect measurements changed. If the
+    suite's history is unavailable, any change of suite commit counts.
+    """
+    reasons = []
+    paths = None
+    if old["commit"] != new["commit"]:
+        changed = diff(old["commit"], new["commit"])
+        if changed is None:
+            reasons.append("benchmark suite (files unknown)")
+        else:
+            paths = [p for p in changed if _affects_measurements(p)]
+            if paths:
+                reasons.append("benchmark suite")
+    for key, label in (("ami_id", "machine image"), ("kernel", "kernel")):
+        if old.get(key) and new.get(key) and old[key] != new[key]:
+            reasons.append(label)
+    if not reasons:
+        return None
+    return {
+        "from": old["commit"], "to": new["commit"], "reasons": reasons, "paths": paths,
+        "from_ami": old.get("ami_id"), "to_ami": new.get("ami_id"),
+    }
+
+
+def annotate_setup_changes(records: list[dict], diff=changed_paths) -> None:
+    """Set ``setup_change`` on each commit whose setup differs from the last known one."""
+    last = None
+    for rec in records:
+        suite = rec.get("suite")
+        rec["setup_change"] = None
+        if suite is None:
+            continue
+        if last is not None:
+            rec["setup_change"] = setup_change(last, suite, diff)
+        last = suite
+
+
 def commit_records(runs: list[dict], cache_path: Path | None, offline: bool) -> list[dict]:
     cache = {}
     if cache_path and cache_path.exists():
@@ -182,7 +261,9 @@ def commit_records(runs: list[dict], cache_path: Path | None, offline: bool) -> 
             "title": info.get("title"),
             "pr": info.get("pr"),
             "author": info.get("author"),
+            "suite": suite_info(run),
         })
+    annotate_setup_changes(records)
 
     if cache_path and updated:
         cache_path.write_text(json.dumps(cache, indent=1, sort_keys=True) + "\n")

@@ -350,6 +350,24 @@ MIN_BENCHMARKS_AT_COMMIT = 3
 # so changes this close together are grouped and the commits are all listed.
 COMMIT_TOLERANCE = 1
 
+# A step caused by a change in the benchmark setup (suite or machine image)
+# lands on the first affected commit, but noisy series can confirm it a few
+# commits later. Such later events in the same metric are flagged too if they
+# start within this many commits of the setup change.
+SETUP_TOLERANCE = 3
+
+
+def _setup_change_at(commits: list[dict] | None, event_commits: list[int]) -> dict | None:
+    """A setup change at the event's candidate commits (or one commit before)."""
+    if not commits:
+        return None
+    lo = max(0, event_commits[0] - COMMIT_TOLERANCE)
+    for ci in range(event_commits[-1], lo - 1, -1):
+        change = commits[ci].get("setup_change")
+        if change:
+            return {"commit_index": ci, **change}
+    return None
+
 
 def _series_entry(r: SeriesResult, c: Change) -> dict:
     return {"metric": r.metric, "config": r.config, "role": r.role,
@@ -379,7 +397,7 @@ def _group(bench: str, kind: str, role: str, items: list) -> dict:
     }
 
 
-def group_changes(results: list[SeriesResult]) -> list[dict]:
+def group_changes(results: list[SeriesResult], commits: list[dict] | None = None) -> list[dict]:
     """Group performance changes into events and, within each, by benchmark.
 
     An event is a change of one kind (regression/improvement) in one metric,
@@ -389,7 +407,8 @@ def group_changes(results: list[SeriesResult]) -> list[dict]:
 
     Groups containing at least one alert series are returned with
     ``role="alert"`` and a ``corroborated`` flag; support series only add
-    evidence. Changes in dashboard series are grouped separately with
+    evidence. If ``commits`` is given, events at or just after a change in the
+    benchmark setup get a ``setup_change`` describing it (otherwise None). Changes in dashboard series are grouped separately with
     ``role="dashboard"``.
     """
     by_kind = defaultdict(lambda: defaultdict(list))
@@ -401,6 +420,7 @@ def group_changes(results: list[SeriesResult]) -> list[dict]:
 
     out = []
     for (kind, metric), events in by_kind[ALERT].items():
+        flagged = None  # last setup change that an event of this kind/metric fell on
         for cluster in _clusters(events):
             per_bench = defaultdict(list)
             for r, c in cluster:
@@ -409,6 +429,11 @@ def group_changes(results: list[SeriesResult]) -> list[dict]:
                          if any(r.role == ALERT for r, _ in items)}
             event_commits = sorted({c.commit_index for items in per_bench.values()
                                     for _, c in items})
+            setup = _setup_change_at(commits, event_commits) if per_bench else None
+            if setup:
+                flagged = setup
+            elif flagged and event_commits[0] - flagged["commit_index"] <= SETUP_TOLERANCE:
+                setup = flagged  # the same step, confirmed late in other series
             for bench, items in per_bench.items():
                 g = _group(bench, kind, ALERT, items)
                 g["metric"] = metric
@@ -416,6 +441,7 @@ def group_changes(results: list[SeriesResult]) -> list[dict]:
                 g["benchmarks_at_commit"] = len(per_bench)
                 g["corroborated"] = (len(items) >= 2
                                      or len(per_bench) >= MIN_BENCHMARKS_AT_COMMIT)
+                g["setup_change"] = setup
                 out.append(g)
 
     for (kind, metric), events in by_kind[DASHBOARD].items():
@@ -478,7 +504,7 @@ def report(dataset: dict, results: list[SeriesResult], since: str | None = None)
     def in_range(ci: int) -> bool:
         return not since or commits[ci]["date"] >= since
 
-    groups = [g for g in group_changes(results)
+    groups = [g for g in group_changes(results, commits)
               if g["role"] == ALERT and in_range(g["commit_index"])]
     for title, corroborated in (("Corroborated changes", True),
                                 ("Uncorroborated changes (low confidence)", False)):
@@ -502,6 +528,11 @@ def report(dataset: dict, results: list[SeriesResult], since: str | None = None)
                     lines.append(f"      {h} {m}")
             elif msg:
                 lines.append(f"    {msg}")
+            setup = gs[0].get("setup_change")
+            if setup:
+                lines.append(
+                    f"    NOTE: benchmark setup changed at {commits[setup['commit_index']]['sha'][:8]} "
+                    f"({', '.join(setup['reasons'])}: {setup['from'][:8]} -> {setup['to'][:8]})")
             for g in sorted(gs, key=lambda g: g["benchmark"]):
                 lines.append(f"  {g['benchmark']}")
                 for s in g["series"]:
@@ -545,7 +576,7 @@ def main() -> None:
     if args.json:
         args.json.write_text(json.dumps({
             "series": [asdict(r) for r in results],
-            "changes": group_changes(results),
+            "changes": group_changes(results, dataset["commits"]),
             "results_changes": results_changes(results),
         }, indent=1))
 

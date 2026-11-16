@@ -8,9 +8,13 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import platform
 import subprocess
 import sys
+import urllib.request
 from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 def get_compiler_info() -> dict:
@@ -106,6 +110,51 @@ def get_libmesh_version(libmesh_dir: str) -> str:
         return "unknown"
 
 
+def get_ami_id() -> str | None:
+    """Return the EC2 image (AMI) ID from instance metadata, or None off EC2."""
+    base = "http://169.254.169.254/latest"
+    try:
+        req = urllib.request.Request(f"{base}/api/token", method="PUT", headers={
+            "X-aws-ec2-metadata-token-ttl-seconds": "60"})
+        with urllib.request.urlopen(req, timeout=2) as resp:
+            token = resp.read().decode()
+        req = urllib.request.Request(f"{base}/meta-data/ami-id", headers={
+            "X-aws-ec2-metadata-token": token})
+        with urllib.request.urlopen(req, timeout=2) as resp:
+            return resp.read().decode().strip() or None
+    except Exception:
+        return None
+
+
+def get_suite_info(env=os.environ) -> dict:
+    """Identify the benchmark setup that produced these results.
+
+    The dashboard compares these between consecutive results to tell changes in
+    the benchmark suite or machine image apart from changes in OpenMC.
+    """
+    commit = env.get("GITHUB_SHA")
+    if not commit:
+        try:
+            commit = subprocess.check_output(
+                ["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD"],
+                stderr=subprocess.DEVNULL, text=True).strip()
+        except Exception:
+            commit = None
+    run_id = env.get("GITHUB_RUN_ID")
+    run_url = None
+    if run_id and env.get("GITHUB_REPOSITORY"):
+        server = env.get("GITHUB_SERVER_URL", "https://github.com")
+        run_url = f"{server}/{env['GITHUB_REPOSITORY']}/actions/runs/{run_id}"
+    return {
+        "commit": commit,
+        "run_id": int(run_id) if run_id else None,
+        "run_attempt": int(env["GITHUB_RUN_ATTEMPT"]) if env.get("GITHUB_RUN_ATTEMPT") else None,
+        "run_url": run_url,
+        "ami_id": get_ami_id(),
+        "kernel": platform.release(),
+    }
+
+
 def find_result_files(results_dir: Path, commit: str, since: float) -> list[Path]:
     """Return ASV result files for `commit` that were written at or after `since`.
 
@@ -177,6 +226,7 @@ def main() -> None:
             }
         },
         "environ": get_env_vars(),
+        "benchmark_suite": get_suite_info(),
     }
     print("Metadata collected:")
     print(json.dumps(metadata, indent=2))

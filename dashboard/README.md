@@ -82,6 +82,27 @@ commit, all candidate commits are listed. An event in a benchmark is
 benchmark, or if the event spans three or more benchmarks. Uncorroborated
 changes are shown separately; most of them are noise.
 
+### Benchmark setup changes
+
+Each result records the benchmark setup that produced it in
+`system_metadata.benchmark_suite`: the commit of this repository, the workflow
+run, and the machine image and kernel (written by
+`scripts/collect_metadata.py`; older results were backfilled from the workflow
+runs with `scripts/backfill_suite_metadata.py`). When the setup changes between
+consecutive results in a way that can affect measurements, the commit gets a
+`setup_change`. A suite change counts only if it touches `benchmarks/`,
+`asv.conf.json`, `.github/workflows/benchmark.yml` or `run_benchmark.py`
+(`MEASUREMENT_PATHS` in `build_data.py`); if the suite's git history isn't
+available, any suite change counts. A different machine image or kernel also
+counts.
+
+Events at a setup change (or one commit after it), and later confirmations of
+the same step in the same metric within 3 commits, are flagged with the setup
+change. They are still listed, since OpenMC may also have changed, but they
+don't set a benchmark's Regression/Improvement status (it shows "Setup changed"
+instead). Rerunning the previous OpenMC commit with the new setup tells the two
+apart.
+
 ## Dashboard site
 
 `site/` is a static page (plain HTML/CSS/ES modules, no build step or
@@ -106,6 +127,9 @@ It has three views:
   marked; hover for commit details, click a point to open that commit.
 - **Commit** (`#/commit/<sha>`): every benchmark at one commit compared with
   its baseline, ordered by how unusual the change is for that series.
+
+Setup changes are drawn as dashed grey lines on the charts and noted on the
+affected events and commits.
 
 The site expects the full ASV report to be published alongside it at `asv/`.
 

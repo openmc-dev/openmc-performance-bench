@@ -6,6 +6,7 @@ import { h, clear } from "./dom.js";
 import { lineChart, sparkline } from "./chart.js";
 
 const OPENMC = "https://github.com/openmc-dev/openmc";
+const BENCH_REPO = "https://github.com/openmc-dev/openmc-performance-bench";
 const SERIAL = "(1, None)";
 const BASELINE_WINDOW = 10;
 // A confirmed change this many commits ago still sets a benchmark's status
@@ -35,7 +36,8 @@ const STATUS = {
   possible_regression: { label: "Possible regression", rank: 2 },
   improvement: { label: "Improvement", rank: 3 },
   possible_improvement: { label: "Possible improvement", rank: 4 },
-  ok: { label: "OK", rank: 5 },
+  setup_change: { label: "Setup changed", rank: 5 },
+  ok: { label: "OK", rank: 6 },
 };
 
 const state = {
@@ -277,7 +279,8 @@ function benchmarkSummary(bench, latest) {
     if (g.benchmark !== bench || g.role !== "alert" || !g.corroborated) continue;
     if (g.commit_index < latest + 1 - RECENT_COMMITS) continue;
     const main = g.series.find((sr) => sr.role === "alert") || g.series[0];
-    consider(g.kind, describe(g.metric, main.config));
+    // A change that coincides with a benchmark setup change may not be OpenMC's
+    consider(g.setup_change ? "setup_change" : g.kind, describe(g.metric, main.config));
   }
   for (const r of state.reg.series) {
     if (r.benchmark !== bench || r.role !== "alert") continue;
@@ -354,6 +357,7 @@ function eventItem(e) {
     h("div", { class: "event-commits" },
       e.event_commits.length > 1 ? "Candidates: " : "",
       e.event_commits.map((ci, k) => [k ? h("br") : null, commitLink(ci)])),
+    e.setup_change ? setupNote(e.setup_change) : null,
     h("div", { class: "event-benchmarks" },
       e.groups.sort((a, b) => a.benchmark.localeCompare(b.benchmark)).map((g) => {
         const main = g.series.find((sr) => sr.role === "alert") || g.series[0];
@@ -366,6 +370,27 @@ function eventItem(e) {
           h("span", { class: "muted" }, `${cfg}${extra}`));
       })),
   );
+}
+
+/** Short explanation of a benchmark setup change, with links to what changed. */
+function setupNote(sc, { full = false } = {}) {
+  const at = commit(sc.commit_index);
+  const what = sc.reasons.join(", ");
+  return h("div", { class: "setup-note" },
+    h("strong", {}, "Benchmark setup changed"),
+    full ? ` with this commit's run (${what}). ` :
+      ` at ${shortDate(at.date)} (${what}), so this may not be caused by OpenMC. `,
+    "Changes: ",
+    h("a", { href: `${BENCH_REPO}/compare/${sc.from.slice(0, 12)}...${sc.to.slice(0, 12)}` },
+      `${sc.from.slice(0, 7)}…${sc.to.slice(0, 7)}`),
+    sc.paths && sc.paths.length ? ` (${sc.paths.length} file${sc.paths.length === 1 ? "" : "s"})` : "",
+    sc.from_ami && sc.to_ami && sc.from_ami !== sc.to_ami ? ` · image ${sc.from_ami} → ${sc.to_ami}` : "",
+    full ? null : ". Rerunning the previous OpenMC commit with the new setup would tell them apart.",
+  );
+}
+
+function setupChangeIndices() {
+  return state.perf.commits.flatMap((c, i) => (c.setup_change ? [i] : []));
 }
 
 function renderBenchmark(app, bench, params) {
@@ -389,7 +414,8 @@ function renderBenchmark(app, bench, params) {
     h("h1", { class: "page-title" }, bench),
     h("p", { class: "page-subtitle" },
       "Each panel is one thread/MPI configuration with its own scale. Markers show detected ",
-      "changes; click a point to see everything that changed at that commit."),
+      "changes and dashed grey lines changes to the benchmark setup; click a point to see ",
+      "everything that changed at that commit."),
   );
 
   const tabs = h("div", { class: "tabs", role: "tablist", "aria-label": "Metric" },
@@ -453,6 +479,7 @@ function renderPanel(bench, metric, config, range, primary) {
     range,
     changes,
     levels,
+    markers: setupChangeIndices(),
     height: primary ? 220 : 170,
     format: (x) => formatValue(metric, x),
     formatTick: (x) => formatValue(metric, x),
@@ -471,6 +498,8 @@ function renderPanel(bench, metric, config, range, primary) {
         ch !== null ? h("div", { class: "tt-row" }, `${formatPct(ch)} vs previous ${BASELINE_WINDOW} commits`) : null,
         change ? h("div", { class: "tt-row" },
           `Detected ${change.kind} starting here: ${formatPct(change.change)}`) : null,
+        c.setup_change ? h("div", { class: "tt-row" },
+          `Benchmark setup changed here (${c.setup_change.reasons.join(", ")})`) : null,
         h("div", { class: "tt-commit" },
           `${longDate(c.date)} · ${c.sha.slice(0, 8)}${c.pr ? ` · #${c.pr}` : ""}`),
         c.title ? h("div", { class: "tt-row" }, c.title) : null,
@@ -519,6 +548,14 @@ function renderCommit(app, sha) {
       idx < n - 1 ? h("a", { href: `#/commit/${shaShort(idx + 1)}` }, "Next commit →") : null),
   );
 
+  if (c.setup_change) {
+    app.append(h("section", { class: "card" },
+      setupNote({ commit_index: idx, ...c.setup_change }, { full: true }),
+      h("p", { class: "subtitle" },
+        "Differences between this commit and earlier ones may come from the setup change ",
+        "rather than from OpenMC.")));
+  }
+
   // Detected changes attributed to (or near) this commit
   const here = state.reg.changes.filter((g) => g.role === "alert" && g.event_commits.includes(idx));
   if (here.length) {
@@ -529,7 +566,8 @@ function renderCommit(app, sha) {
           h("a", { href: `#/benchmark/${encodeURIComponent(g.benchmark)}?metric=${g.metric}` }, g.benchmark),
           h("span", { class: "secondary" }, metricLabel(g.metric)),
           g.corroborated ? null : h("span", { class: "muted" }, "low confidence"),
-          g.event_commits.length > 1 ? h("span", { class: "muted" }, "· also attributed to an adjacent commit") : null),
+          g.event_commits.length > 1 ? h("span", { class: "muted" }, "· also attributed to an adjacent commit") : null,
+          g.setup_change ? h("span", { class: "muted" }, "· coincides with a setup change") : null),
         h("div", { class: "event-benchmarks" }, g.series.map((sr) =>
           h("span", {}, `${configLabel(sr.config)} ${formatPct(sr.change)}`))),
       )))));
