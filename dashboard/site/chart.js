@@ -143,12 +143,10 @@ export function lineChart(el, opts) {
       w += `L${x(b)},${m.top + ph}Z`;
       svg.append(s("path", { class: "series-wash", d: w }));
     }
-    // Setup-change markers, then change markers and levels: above the wash,
-    // below the line
-    for (const i of opts.markers || []) {
-      if (i < i0 || i > i1) continue;
-      svg.append(s("line", { class: "setup-rule", x1: x(i), x2: x(i), y1: m.top, y2: m.top + ph }));
-    }
+    // Change markers, then setup-change markers, then levels: above the wash,
+    // below the line. Detected changes are flagged at the top; setup changes
+    // get a hollow marker below the axis and a dashed rule drawn over any
+    // change rule at the same commit, so both stay visible when they coincide.
     for (const c of opts.changes || []) {
       if (c.commit_index < i0 || c.commit_index > i1) continue;
       const cx = x(c.commit_index);
@@ -156,6 +154,14 @@ export function lineChart(el, opts) {
         s("line", { class: `change-rule ${c.kind}`, x1: cx, x2: cx, y1: m.top, y2: m.top + ph }),
         s("path", { class: `change-flag ${c.kind}`,
                     d: `M${cx - 5},${m.top - 8} h10 l-5,7 z` }),
+      );
+    }
+    for (const i of opts.markers || []) {
+      if (i < i0 || i > i1) continue;
+      const sx = x(i);
+      svg.append(
+        s("line", { class: "setup-rule", x1: sx, x2: sx, y1: m.top, y2: m.top + ph }),
+        s("path", { class: "setup-flag", d: `M${sx},${m.top + ph + 2} l5,7 h-10 z` }),
       );
     }
 

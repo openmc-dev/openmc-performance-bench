@@ -210,7 +210,8 @@ table.data th button { font: inherit; color: inherit; background: none; border: 
 .change-flag.regression { fill: var(--critical); }
 .change-flag.improvement { fill: var(--good); }
 .change-flag.changed { fill: var(--text-muted); }
-.setup-rule { stroke: var(--text-muted); stroke-width: 1; stroke-dasharray: 3 3; }
+.setup-rule { stroke: var(--text-secondary); stroke-width: 1.5; stroke-dasharray: 4 3; }
+.setup-flag { fill: var(--surface-1); stroke: var(--text-secondary); stroke-width: 1.5; stroke-linejoin: round; }
 .setup-note { font-size: 13px; color: var(--text-secondary); margin: 4px 0 6px; }
 .setup-note strong { color: var(--text-primary); font-weight: 600; }
 .level-line { stroke: var(--text-muted); stroke-width: 1; stroke-opacity: 0.6; }

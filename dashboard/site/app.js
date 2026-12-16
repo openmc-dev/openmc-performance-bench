@@ -414,7 +414,8 @@ function renderBenchmark(app, bench, params) {
     h("h1", { class: "page-title" }, bench),
     h("p", { class: "page-subtitle" },
       "Each panel is one thread/MPI configuration with its own scale. Markers show detected ",
-      "changes and dashed grey lines changes to the benchmark setup; click a point to see ",
+      "changes; dashed grey lines with a hollow marker below the axis show changes to the ",
+      "benchmark setup. Click a point to see ",
       "everything that changed at that commit."),
   );
 
