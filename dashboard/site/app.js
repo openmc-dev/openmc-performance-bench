@@ -311,8 +311,11 @@ function renderEvents({ bench = null } = {}) {
     events.get(key).groups.push(g);
   }
   const all = [...events.values()].sort((a, b) => b.event_commits[0] - a.event_commits[0]);
-  const strong = all.filter((e) => e.corroborated);
-  const weak = all.filter((e) => !e.corroborated);
+  // Changes at a benchmark setup change are real but may not be OpenMC's, so
+  // they get their own section rather than the main or low-confidence lists
+  const atSetup = all.filter((e) => e.setup_change);
+  const strong = all.filter((e) => e.corroborated && !e.setup_change);
+  const weak = all.filter((e) => !e.corroborated && !e.setup_change);
 
   const list = (evs) => h("ul", { class: "events" }, evs.map(eventItem));
   const card = h("section", { class: "card" },
@@ -322,6 +325,12 @@ function renderEvents({ bench = null } = {}) {
       "or benchmark. Times and memory are at 1 thread unless noted."),
     strong.length ? list(strong) : h("p", { class: "muted" }, "No confirmed changes in this range."),
   );
+  if (atSetup.length) {
+    card.append(h("details", { class: "disclosure" },
+      h("summary", {}, `At benchmark setup changes (${atSetup.length}): `,
+        "the setup changed at the same commit, so these may not be caused by OpenMC"),
+      list(atSetup)));
+  }
   if (weak.length) {
     card.append(h("details", { class: "disclosure" },
       h("summary", {}, `Low-confidence changes (${weak.length}): seen in only one series, often noise`),
@@ -353,7 +362,8 @@ function eventItem(e) {
       badge(e.kind),
       h("span", { class: "event-title" },
         `${metricLabel(e.metric)}, ${e.groups.length} benchmark${e.groups.length === 1 ? "" : "s"}`),
-      h("span", { class: "event-meta" }, longDate(commit(first).date))),
+      h("span", { class: "event-meta" }, longDate(commit(first).date)),
+      e.setup_change && !e.corroborated ? h("span", { class: "event-meta" }, "· low confidence") : null),
     h("div", { class: "event-commits" },
       e.event_commits.length > 1 ? "Candidates: " : "",
       e.event_commits.map((ci, k) => [k ? h("br") : null, commitLink(ci)])),

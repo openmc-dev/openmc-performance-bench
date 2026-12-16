@@ -98,9 +98,10 @@ counts.
 
 Events at a setup change (or one commit after it), and later confirmations of
 the same step in the same metric within 3 commits, are flagged with the setup
-change. They are still listed, since OpenMC may also have changed, but they
-don't set a benchmark's Regression/Improvement status (it shows "Setup changed"
-instead). Rerunning the previous OpenMC commit with the new setup tells the two
+change. The dashboard lists them in a separate "At benchmark setup changes"
+section rather than with other changes (OpenMC may also have changed, so they
+aren't hidden), and they don't set a benchmark's Regression/Improvement status
+(it shows "Setup changed" instead). Rerunning the previous OpenMC commit with the new setup tells the two
 apart.
 
 ## Dashboard site
