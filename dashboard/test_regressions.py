@@ -6,7 +6,7 @@ Run with:  python -m unittest discover dashboard
 import random
 import unittest
 
-from regressions import (POLICIES, Params, analyze, analyze_results_series,
+from regressions import (POLICIES, Params, _segment_noise, analyze, analyze_results_series,
                          analyze_series, group_changes, results_changes)
 
 TIME = next(p for p in POLICIES if p.metric == "transport_time")
@@ -311,6 +311,124 @@ class SetupChanges(unittest.TestCase):
         ds = Analyze().dataset(step_benchmarks=3, step_parallel=False)
         groups = [g for g in group_changes(analyze(ds)) if g["role"] == "alert"]
         self.assertTrue(all(g["setup_change"] is None for g in groups))
+
+
+class SetupSegments(unittest.TestCase):
+    """Noise is estimated separately on each side of a benchmark setup change."""
+
+    def noisy_then_quiet(self, step_at=None):
+        values = noisy(40, rel_noise=0.20, seed=1) + noisy(30, rel_noise=0.002, seed=2)
+        if step_at is not None:
+            values = values[:step_at] + [v * 1.05 for v in values[step_at:]]
+        return values
+
+    def test_noisy_history_hides_later_steps_without_boundaries(self):
+        r = analyze_series(self.noisy_then_quiet(step_at=55), TIME)
+        self.assertNotIn(55, [c.commit_index for c in r.changes])
+        self.assertGreater(r.threshold, 0.05)
+
+    def test_quiet_segment_detects_small_step(self):
+        r = analyze_series(self.noisy_then_quiet(step_at=55), TIME, boundaries=[40])
+        self.assertIn(55, [c.commit_index for c in r.changes])
+        self.assertLess(r.noise, 0.01)
+
+    def test_no_steps_inside_noisy_segment(self):
+        r = analyze_series(self.noisy_then_quiet(), TIME, boundaries=[40])
+        self.assertTrue(all(c.commit_index >= 40 for c in r.changes), r.changes)
+
+    def test_no_steps_across_boundary_from_noisy_segment(self):
+        # A noisy setup (e.g. random sphere packings) followed by a quiet one at
+        # a lower level: the comparison straddles the setup change, and the
+        # noisy baseline can't say whether there was a step
+        values = noisy(40, level=10.5, rel_noise=0.20, seed=4) + noisy(30, rel_noise=0.002, seed=5)
+        r = analyze_series(values, TIME, boundaries=[40])
+        self.assertEqual(r.changes, [])
+        self.assertLess(r.noise, 0.01)
+
+    def test_large_step_from_noisy_segment_is_detected(self):
+        # Like pre-loading nuclear data: noisy, slow initialization, then fast
+        values = noisy(40, level=100.0, rel_noise=0.20, seed=8) + noisy(30, rel_noise=0.002, seed=9)
+        r = analyze_series(values, TIME, boundaries=[40])
+        self.assertEqual([(c.commit_index, c.kind) for c in r.changes], [(40, "improvement")])
+
+    def test_step_at_boundary_uses_larger_threshold(self):
+        values = noisy(40, rel_noise=0.015, seed=6) + noisy(30, level=10.4, rel_noise=0.002, seed=7)
+        r = analyze_series(values, TIME, boundaries=[40])
+        self.assertEqual(r.changes, [])   # 4% < 4 x 1.5% noise before the change
+        values = values[:40] + [v * 2 for v in values[40:]]
+        r = analyze_series(values, TIME, boundaries=[40])
+        self.assertEqual([c.commit_index for c in r.changes], [40])
+
+    def test_short_segment_borrows_previous_noise(self):
+        ys = [0.0, 0.01] * 20 + [0.0] * 5   # segment 1 is too short to trust
+        seg_of = [0] * 40 + [1] * 5
+        sigmas = _segment_noise(ys, seg_of, 2, Params())
+        self.assertEqual(sigmas[1], sigmas[0])
+        self.assertGreater(sigmas[0], 0)
+
+    def test_short_noisier_segment_keeps_own_noise(self):
+        ys = [0.0] * 40 + [0.0, 0.05, 0.0, 0.05, 0.0]
+        seg_of = [0] * 40 + [1] * 5
+        sigmas = _segment_noise(ys, seg_of, 2, Params())
+        self.assertGreater(sigmas[1], sigmas[0])
+
+    def test_analyze_uses_setup_changes(self):
+        ds = {"commits": [{"setup_change": {"x": 1} if i == 40 else None} for i in range(70)],
+              "benchmarks": {"B": {"transport_time": {"(1, None)": self.noisy_then_quiet(55)}}}}
+        r = next(r for r in analyze(ds) if r.metric == "transport_time")
+        self.assertIn(55, [c.commit_index for c in r.changes])
+
+
+def timings(init=None, transport=None, total=None, init_parallel=None):
+    """One benchmark's 1-thread timings (40 commits) with optional steps at commit 20."""
+    def series(level, step, seed):
+        return noisy(20, level=level, seed=seed) + noisy(20, level=level * (step or 1.0), seed=seed + 1)
+    metrics = {
+        "initialization_time": {"(1, None)": series(2.0, init, 10)},
+        "transport_time": {"(1, None)": series(10.0, transport, 20)},
+        "total_time_elapsed": {"(1, None)": series(12.0, total, 30)},
+    }
+    if init_parallel is not None:
+        metrics["initialization_time"]["(4, None)"] = series(2.0, init_parallel, 40)
+    return metrics
+
+
+def alert_groups(benchmarks):
+    ds = {"commits": [{} for _ in range(40)], "benchmarks": benchmarks}
+    return [g for g in group_changes(analyze(ds), ds["commits"]) if g["role"] == "alert"]
+
+
+class InitializationAndTotalTime(unittest.TestCase):
+    def test_init_support_corroborates_init_alert(self):
+        groups = alert_groups({"B": timings(init=1.2, total=1.2 * 2 / 12 + 10 / 12,
+                                            init_parallel=1.2)})
+        init = [g for g in groups if g["metric"] == "initialization_time"]
+        self.assertEqual(len(init), 1)
+        self.assertTrue(init[0]["corroborated"])
+        self.assertEqual(sorted(s["role"] for s in init[0]["series"]), ["alert", "support"])
+
+    def test_total_explained_by_transport_is_dropped(self):
+        groups = alert_groups({"B": timings(transport=1.1, total=1.1)})
+        self.assertEqual(sorted(g["metric"] for g in groups), ["transport_time"])
+
+    def test_total_explained_by_init_is_dropped(self):
+        groups = alert_groups({"B": timings(init=1.5, total=1.1)})
+        self.assertEqual(sorted(g["metric"] for g in groups), ["initialization_time"])
+
+    def test_total_alone_is_kept(self):
+        groups = alert_groups({"B": timings(total=1.1)})  # e.g. slower output writing
+        self.assertEqual([g["metric"] for g in groups], ["total_time_elapsed"])
+
+    def test_corroboration_ignores_explained_benchmarks(self):
+        groups = alert_groups({
+            "A": timings(transport=1.1, total=1.1),
+            "B": timings(transport=1.1, total=1.1),
+            "C": timings(total=1.1),
+        })
+        total = [g for g in groups if g["metric"] == "total_time_elapsed"]
+        self.assertEqual([g["benchmark"] for g in total], ["C"])
+        self.assertFalse(total[0]["corroborated"])
+        self.assertEqual(total[0]["benchmarks_at_commit"], 1)
 
 
 if __name__ == "__main__":

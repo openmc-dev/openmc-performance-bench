@@ -11,8 +11,11 @@ requires a change to persist rather than reacting to a single noisy run, and it
 attributes the change to the first commit of the step.
 
 Noise is estimated from the median absolute difference between consecutive
-commits, which is robust to the steps we are trying to find. Series whose noise
-exceeds a cap are reported as "noisy" and not analyzed.
+commits, which is robust to the steps we are trying to find. It is estimated
+separately for each stretch of commits between changes in the benchmark setup
+(e.g. nuclear data pre-loading made initialization times far less noisy), so
+that noise before a setup change doesn't blunt detection after it. Series whose
+current noise exceeds a cap are reported as "noisy" and not analyzed.
 
 Every analyzed series has a role:
 
@@ -70,6 +73,12 @@ POLICIES = (
     *(Policy(m, ALERT, min_value=0.25) for m in SCRIPT_TIMINGS),
     Policy("max_rss_kb", ALERT, configs="all", min_change=0.02),
     Policy("figure_of_merit", ALERT, higher_is_worse=False, min_change=0.05),
+    # Stable since nuclear data is pre-loaded before benchmarking (Nov 2026);
+    # shorter initialization times change by only milliseconds
+    Policy("initialization_time", ALERT, min_value=0.1),
+    # Total time changes already explained by transport or initialization time
+    # are dropped (EXPLAINED_BY), so this flags changes in the other phases
+    Policy("total_time_elapsed", ALERT, min_value=0.25),
 
     # --- Corroborating evidence only ---
     Policy("transport_time", SUPPORT, configs="parallel", min_value=1.0),
@@ -77,12 +86,11 @@ POLICIES = (
            fallback_for="transport_time"),
     Policy("figure_of_merit", SUPPORT, configs="parallel", higher_is_worse=False,
            min_change=0.05),
+    # Short parallel initialization times are noisy
+    Policy("initialization_time", SUPPORT, configs="parallel", min_value=0.25),
+    Policy("total_time_elapsed", SUPPORT, configs="parallel", min_value=1.0),
 
     # --- Dashboard only ---
-    # Includes initialization time, which is bimodal (cold vs. warm file cache)
-    Policy("total_time_elapsed", DASHBOARD, min_value=0.25),
-    # Promote to ALERT once nuclear data is pre-cached before benchmarking
-    Policy("initialization_time", DASHBOARD, min_value=0.25),
     # Promote to ALERT once parallel runs are long enough to measure scaling
     Policy("parallel_efficiency", DASHBOARD, configs="parallel", higher_is_worse=False,
            min_change=0.05, min_value=1.0, min_value_metric="transport_time"),
@@ -101,6 +109,7 @@ class Params:
     z: float = 4.0          # threshold in units of series noise
     max_noise: float = 0.10  # series noisier than this (relative sigma) are skipped
     recent: int = 10        # a confirmed change this many commits ago is "recent"
+    min_segment: int = 10   # setup segments shorter than this borrow the previous one's noise
     results_tol: float = 1e-9  # relative tolerance for deterministic values
 
 
@@ -134,9 +143,37 @@ def _kind(delta: float, higher_is_worse: bool) -> str:
     return "regression" if worse else "improvement"
 
 
+def _noise(ys: list[float]) -> float | None:
+    """Robust noise (sigma of one value) from consecutive differences, or None."""
+    diffs = [abs(b - a) for a, b in zip(ys, ys[1:])]
+    return 1.4826 * median(diffs) / math.sqrt(2) if diffs else None
+
+
+def _segment_noise(ys: list[float], seg_of: list[int], n_segments: int,
+                   params: Params) -> list[float]:
+    """Noise for each setup segment.
+
+    A segment with fewer than ``min_segment`` points can't be trusted on its
+    own, so it uses the larger of its own estimate and the previous segment's.
+    """
+    sigmas: list[float] = []
+    for k in range(n_segments):
+        own = _noise([y for y, s in zip(ys, seg_of) if s == k])
+        n = seg_of.count(k)
+        if sigmas and (own is None or n < params.min_segment):
+            own = max(sigmas[-1], own or 0.0)
+        sigmas.append(own if own is not None else 0.0)
+    return sigmas
+
+
 def analyze_series(values: list[float | None], policy: Policy,
-                   params: Params = Params()) -> SeriesResult:
-    """Look for sustained steps in one value array aligned with the commit list."""
+                   params: Params = Params(),
+                   boundaries: list[int] = ()) -> SeriesResult:
+    """Look for sustained steps in one value array aligned with the commit list.
+
+    ``boundaries`` are the commit indices at which the benchmark setup changed;
+    noise is estimated separately on each side of them.
+    """
     result = SeriesResult("", policy.metric, "", policy.role, "insufficient_data")
     points = [(i, math.log(v)) for i, v in enumerate(values) if v is not None and v > 0]
     if len(points) < params.min_baseline + 1:
@@ -144,14 +181,21 @@ def analyze_series(values: list[float | None], policy: Policy,
 
     idx = [i for i, _ in points]
     ys = [y for _, y in points]
+
     if policy.min_value and not policy.min_value_metric \
             and math.exp(median(ys)) < policy.min_value:
         result.status = "too_small"
         return result
 
-    diffs = [abs(b - a) for a, b in zip(ys, ys[1:])]
-    sigma = 1.4826 * median(diffs) / math.sqrt(2)
-    threshold = max(math.log1p(policy.min_change), params.z * sigma)
+    # Setup segment of each point, and noise and threshold per segment. Points
+    # with no setup change between them are in the same segment, so without
+    # boundaries this is a single, whole-series estimate.
+    seg_of = [sum(1 for b in boundaries if b <= i) for i in idx]
+    seg_of = [s - seg_of[0] for s in seg_of]  # segments before the first point are empty
+    sigmas = _segment_noise(ys, seg_of, seg_of[-1] + 1, params)
+    thresholds = [max(math.log1p(policy.min_change), params.z * sg) for sg in sigmas]
+    max_sigma = math.log1p(params.max_noise)
+    sigma, threshold = sigmas[-1], thresholds[-1]
     result.noise = math.expm1(sigma)
     result.threshold = math.expm1(threshold)
 
@@ -162,16 +206,27 @@ def analyze_series(values: list[float | None], policy: Policy,
     prev = baseline(0, len(ys) - 1)
     result.latest_change = math.expm1(ys[-1] - median(prev))
 
-    if sigma > math.log1p(params.max_noise):
+    if sigma > max_sigma:
         result.status = "noisy"
         return result
 
-    def shifted(base_med: float, recent: list[float]) -> float | None:
-        """Return the step size if all of `recent` moved past the threshold together."""
-        d = median(recent) - base_med
-        if abs(d) <= threshold:
+    def shifted(base_med: float, recent: list[float], lo: int, hi: int) -> float | None:
+        """Return the step size if all of `recent` moved past the threshold together.
+
+        ``ys[lo:hi]`` are the points compared (baseline and recent). None are
+        compared within a segment that was too noisy. A comparison spanning a
+        setup change uses the largest threshold of the segments it spans, so a
+        noisy baseline before the change only shows large steps (such as
+        pre-loading's effect on initialization time).
+        """
+        segs = range(seg_of[lo], seg_of[hi - 1] + 1)
+        if all(sigmas[k] > max_sigma for k in segs):
             return None
-        if all(abs(r - base_med) > threshold / 2 and (r - base_med) * d > 0 for r in recent):
+        t = max(thresholds[k] for k in segs)
+        d = median(recent) - base_med
+        if abs(d) <= t:
+            return None
+        if all(abs(r - base_med) > t / 2 and (r - base_med) * d > 0 for r in recent):
             return d
         return None
 
@@ -181,7 +236,7 @@ def analyze_series(values: list[float | None], policy: Policy,
         base = baseline(seg, j)
         if len(base) >= params.min_baseline:
             m = median(base)
-            d = shifted(m, ys[j:j + params.persist])
+            d = shifted(m, ys[j:j + params.persist], j - len(base), j + params.persist)
             if d is not None:
                 after = median(ys[j:j + params.persist])
                 start = _refine_start(ys, seg, j, m, after, params.persist)
@@ -211,7 +266,7 @@ def analyze_series(values: list[float | None], policy: Policy,
         base = baseline(seg, j)
         if len(base) < params.min_baseline:
             continue
-        d = shifted(median(base), ys[j:])
+        d = shifted(median(base), ys[j:], j - len(base), len(ys))
         if d is not None:
             result.status = "possible_" + _kind(d, policy.higher_is_worse)
             break
@@ -321,6 +376,8 @@ def _too_small(metrics: dict, config: str, policy: Policy) -> bool:
 
 
 def analyze(dataset: dict, params: Params = Params()) -> list[SeriesResult]:
+    boundaries = [i for i, c in enumerate(dataset.get("commits", []))
+                  if c.get("setup_change")]
     results = []
     for bench, metrics in sorted(dataset["benchmarks"].items()):
         for policy in POLICIES:
@@ -334,7 +391,7 @@ def analyze(dataset: dict, params: Params = Params()) -> list[SeriesResult]:
                 elif policy.role == RESULTS:
                     r = analyze_results_series(values, policy, params)
                 else:
-                    r = analyze_series(values, policy, params)
+                    r = analyze_series(values, policy, params, boundaries)
                 r.benchmark, r.config = bench, config
                 results.append(r)
     return results
@@ -349,6 +406,27 @@ MIN_BENCHMARKS_AT_COMMIT = 3
 # many commits apart (noise near the step, or commits benchmarked back-to-back),
 # so changes this close together are grouped and the commits are all listed.
 COMMIT_TOLERANCE = 1
+
+# Metrics whose changes are already explained by changes in their parts: a
+# total-time change in a benchmark that also changed transport or
+# initialization time (same direction, same or adjacent commit) is not reported
+# again, so total time only flags changes in the other phases.
+EXPLAINED_BY = {"total_time_elapsed": ("transport_time", "initialization_time")}
+
+
+def _explained(results: list[SeriesResult]):
+    """Return a predicate: is this (series, change) explained by another metric?"""
+    parts = defaultdict(list)  # (benchmark, part metric, kind) -> commit indices
+    for r in results:
+        for c in r.changes:
+            parts[(r.benchmark, r.metric, c.kind)].append(c.commit_index)
+
+    def explained(r: SeriesResult, c: Change) -> bool:
+        return any(abs(ci - c.commit_index) <= COMMIT_TOLERANCE
+                   for m in EXPLAINED_BY.get(r.metric, ())
+                   for ci in parts[(r.benchmark, m, c.kind)])
+    return explained
+
 
 # A step caused by a change in the benchmark setup (suite or machine image)
 # lands on the first affected commit, but noisy series can confirm it a few
@@ -408,12 +486,17 @@ def group_changes(results: list[SeriesResult], commits: list[dict] | None = None
     Groups containing at least one alert series are returned with
     ``role="alert"`` and a ``corroborated`` flag; support series only add
     evidence. If ``commits`` is given, events at or just after a change in the
-    benchmark setup get a ``setup_change`` describing it (otherwise None). Changes in dashboard series are grouped separately with
-    ``role="dashboard"``.
+    benchmark setup get a ``setup_change`` describing it (otherwise None).
+    Changes explained by another metric (EXPLAINED_BY) are left out before
+    grouping, so they don't count as corroboration either. Changes in dashboard
+    series are grouped separately with ``role="dashboard"``.
     """
+    explained = _explained(results)
     by_kind = defaultdict(lambda: defaultdict(list))
     for r in results:
         for c in r.changes:
+            if r.role in (ALERT, SUPPORT) and explained(r, c):
+                continue
             if r.role in (ALERT, SUPPORT, DASHBOARD):
                 group = DASHBOARD if r.role == DASHBOARD else ALERT
                 by_kind[group][(c.kind, r.metric)].append((r, c))

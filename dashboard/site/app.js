@@ -25,6 +25,9 @@ const METRIC_LABELS = {
   figure_of_merit: "Figure of merit",
 };
 const METRIC_ORDER = Object.keys(METRIC_LABELS);
+// Metrics whose changes are explained by changes in their parts (matches
+// EXPLAINED_BY in regressions.py)
+const EXPLAINED_BY = { total_time_elapsed: ["transport_time", "initialization_time"] };
 // Metrics where a higher value is better (everything else: lower is better)
 const HIGHER_IS_BETTER = new Set([
   "parallel_efficiency", "calc_rate_active", "calc_rate_inactive", "figure_of_merit",
@@ -282,11 +285,15 @@ function benchmarkSummary(bench, latest) {
     // A change that coincides with a benchmark setup change may not be OpenMC's
     consider(g.setup_change ? "setup_change" : g.kind, describe(g.metric, main.config));
   }
-  for (const r of state.reg.series) {
-    if (r.benchmark !== bench || r.role !== "alert") continue;
-    if (r.status === "possible_regression" || r.status === "possible_improvement") {
-      consider(r.status, describe(r.metric, r.config));
-    }
+  const pending = state.reg.series.filter((r) => r.benchmark === bench &&
+    (r.status === "possible_regression" || r.status === "possible_improvement"));
+  for (const r of pending) {
+    if (r.role !== "alert") continue;
+    // A pending total-time change that transport or initialization time
+    // already shows is the same change (EXPLAINED_BY in regressions.py)
+    const parts = EXPLAINED_BY[r.metric] || [];
+    if (pending.some((o) => parts.includes(o.metric) && o.status === r.status)) continue;
+    consider(r.status, describe(r.metric, r.config));
   }
   if (v[latest] === null || v[latest] === undefined) {
     consider("failing", metricLabel(metric));

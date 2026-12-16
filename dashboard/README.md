@@ -48,10 +48,12 @@ Which series are analyzed, in what role, and how sensitively is set by
 | Python-API timings (`integration_seconds`, ...) | alert | 1 thread | 3% | skipped if median < 0.25 s |
 | `max_rss_kb` | alert | all | 2% | |
 | `figure_of_merit` | alert | 1 thread | 5% | higher is better |
+| `initialization_time` | alert | 1 thread | 3% | skipped if median < 0.1 s; stable since nuclear data is pre-loaded |
+| `total_time_elapsed` | alert | 1 thread | 3% | skipped if median < 0.25 s; changes explained by transport or initialization time are dropped |
 | `transport_time` | support | parallel | 3% | skipped if median < 1 s |
 | `figure_of_merit` | support | parallel | 5% | |
-| `total_time_elapsed` | dashboard | 1 thread | 3% | includes bimodal initialization time |
-| `initialization_time` | dashboard | 1 thread | 3% | promote once nuclear data is pre-cached |
+| `initialization_time` | support | parallel | 3% | skipped if median < 0.25 s |
+| `total_time_elapsed` | support | parallel | 3% | skipped if median < 1 s |
 | `parallel_efficiency` | dashboard | parallel | 5% | skipped if parallel transport time < 1 s |
 | `avg_rel_error`, `max_rel_error`, `pct_cells_with_tallies` | results | all | any | |
 
@@ -63,7 +65,15 @@ than both the minimum change and 4x the series' noise, and each of those 3
 commits individually moved the same way. The step is then attributed to the
 first commit from which values sit closer to the new level than the old one.
 Noise is estimated from the median absolute difference between consecutive
-commits; series noisier than 10% are reported as `noisy`.
+commits, separately for each stretch of commits between benchmark setup
+changes (see below), so that a noisier past setup doesn't blunt detection now.
+Pre-loading nuclear data (Nov 2026), for example, cut 1-thread initialization
+noise from about 16% to 0.2%. A stretch with fewer than 10 results uses the
+larger of its own noise and the previous stretch's. A comparison that spans a
+setup change uses the larger threshold of the two sides, so after a noisy
+stretch only large steps are found at the change (like pre-loading's effect on
+initialization time). Series whose current noise is above 10% are reported as
+`noisy`, and no changes are looked for within a stretch that noisy.
 
 A series with no value in the last 3 commits (e.g. a failing or removed
 benchmark) is reported as `stale`: its confirmed changes are kept, but its
@@ -81,6 +91,12 @@ commit, all candidate commits are listed. An event in a benchmark is
 **corroborated** if it appears in two or more alert/support series of that
 benchmark, or if the event spans three or more benchmarks. Uncorroborated
 changes are shown separately; most of them are noise.
+
+Total time is the sum of initialization, transport and other phases (e.g.
+writing output), so a total-time change in a benchmark whose transport or
+initialization time changed the same way at the same or an adjacent commit is
+dropped before grouping (`EXPLAINED_BY` in `regressions.py`). Total time
+therefore only reports changes in the other phases.
 
 ### Benchmark setup changes
 
